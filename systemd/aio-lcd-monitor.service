@@ -6,8 +6,10 @@
 # Scheme: one standalone H.264 keyframe (baseline) every 2 s, then silence —
 # the panel holds the last decoded frame; minimal CPU (~0.7% of one core).
 #
-# NOTE: on firmware 0.7 the reset command (0x8E) never answers, so the
-# monitor runs with --no-reset. On firmware 1.2+ you may remove --no-reset.
+# The reset command (0x8E) only answers on firmware 1.2+; the tool reads the
+# firmware version and skips the reset on older firmware by itself.
+# While running it polls "LCD available" (0x17) every 2 s and recovers a stuck
+# screen; if recovery does not help it exits and systemd restarts it.
 
 [Unit]
 Description=HydroShift LCD headless monitoring (aio_lcd.py monitor h264)
@@ -16,11 +18,12 @@ StartLimitIntervalSec=300
 StartLimitBurst=3
 
 [Service]
-# keyint=1: every frame is a standalone IDR (no deltas).
-# WARNING: do NOT combine keyint=1 with frequent deltas on <0.7 firmware.
-Environment=AIO_KEYINT=1
+# --all-idr: every frame is a standalone keyframe (no deltas), so one frame
+# the panel drops cannot corrupt the ones after it. Meant for rare updates
+# like this; a continuous stream (many frames per second) should keep the
+# default GOP - frequent keyframes mixed with deltas freeze the display.
 Type=simple
-ExecStart=/usr/bin/python3 /opt/aio_lcd.py monitor h264 --no-reset --refresh 2 --burst 1
+ExecStart=/usr/bin/python3 /opt/aio_lcd.py monitor h264 --refresh 2 --burst 1 --all-idr
 Restart=on-failure
 RestartSec=15
 

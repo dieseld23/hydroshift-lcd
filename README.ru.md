@@ -34,7 +34,7 @@ pip install hid pillow          # в системе нужен hidapi
 
 python3 tools/aio_lcd.py info          # обороты помпы, температура, прошивка
 python3 tools/aio_lcd.py jpeg img.jpg  # показать статичную картинку
-python3 tools/aio_lcd.py monitor h264 --refresh 2 --burst 1
+python3 tools/aio_lcd.py monitor h264 --refresh 2 --burst 1 --all-idr
                                        # headless-монитор: один самостоятельный
                                        # ключевой кадр раз в 2 с, потом тишина
 sudo python3 tools/aio_fw.py flash fw0.7.bin --yes   # откат прошивки

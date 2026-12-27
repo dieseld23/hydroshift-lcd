@@ -36,6 +36,9 @@ research_clients/, сводка в КЛИЕНТ_LCD_реверс.md):
 """
 
 import argparse
+import hashlib
+import os
+import re
 import sys
 import time
 
@@ -58,16 +61,59 @@ HANDSHAKE, GET_FIRMWARE = 0x81, 0x86   # A-канал
 FW_MAGIC = bytes.fromhex("7856341255AAA A55".replace(" ", ""))
 FW_MAGIC_OFF = 0x80000                 # где магию ищет прошивка (lit 0x81874)
 
+# --- which model an image is for -------------------------------------------
+# The device checks only the header magic, so an image built for a sibling
+# model (7399 RGB, 739A TL, Galahad II) passes its check and gets flashed.
+# The flasher therefore has to make sure the image matches the model.
+KNOWN_PIDS = {
+    0x7398: "HydroShift LCD 360SW",
+    0x7399: "HydroShift LCD RGB",
+    0x739A: "HydroShift LCD TL",
+    0x7391: "Galahad II LCD",
+    0x7395: "Galahad II Vision",
+}
+BOOTLOADER_PID = 0x3F0B
+# u16le model id inside the image. Present in 1.3 images only: 0.x images end
+# before this offset and the 1.2 image holds unrelated data there, so a value
+# is trusted only when it is one of KNOWN_PIDS.
+PID_OFF = 0x980C5
+# Published vendor images (firmware/FIRMWARES.*.md): sha256 -> (pid, version)
+KNOWN_IMAGES = {
+    "053455e908fc0ee0293fb7d242da86b7c7f706610041414142f7df18a11b8597": (0x7398, "0.6"),
+    "6946a44aae236310ca1bd9bcf97be8aea0f7c86b16a670cc94c00b64dcb2589e": (0x7398, "0.7"),
+    "0b26462620ebd79124d0ac534ec3f75d20e13f736d91f26c6ab136688e372902": (0x7398, "1.2"),
+    "2eb94655992f73c0faa551318e315b42b2b1e6b68fe6fb5ed6895f289f896cc3": (0x7398, "1.3"),
+}
+
 DISCARD_PACKETS = 10                   # discardInputPacket(10)
 PACKET_PAUSE_MS = 10                   # Thread.Sleep(10) между чанками
 READ_TIMEOUT_MS = 10_000               # WriteTimeout = ReadTimeout = 10 c
 PRE_ACTIVATE_PAUSE_S = 2.0             # Thread.Sleep(2000) после загрузки
 POST_ACTIVATE_PAUSE_S = 5.0            # Thread.Sleep(5000) после активации
 REBOOT_WATCH_S = 40.0                  # сколько ждать возврата устройства
+POLL_S = 0.3                           # шаг опроса шины при ожидании перезагрузки
+OTHER_CLIENT_LISTEN_S = 3.0            # L-Connect: handshake 1/с, 0x17 раз в 2 с
+
+
+def utf8_console():
+    """Messages are Russian; a Windows console (cp1252/cp437) cannot encode
+    them and the first print() raised UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
 
 
 def log(msg):
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:        # stream not UTF-8 and utf8_console() was not called
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(line.encode(enc, "replace").decode(enc), flush=True)
 
 
 # ---------------------------------------------------------------- образ .bin
@@ -96,6 +142,52 @@ def verify_image(path):
         ver = next((v for v in ver[1:] if v.startswith(b"N9")), ver[0])
         log(f"сборка: {date.decode('ascii', 'replace')} {ver.decode('ascii', 'replace')}")
     return errors, data
+
+
+def embedded_pid(data):
+    """Model id stored in the image, or None when the image has none."""
+    if len(data) < PID_OFF + 2:
+        return None
+    pid = int.from_bytes(data[PID_OFF:PID_OFF + 2], "little")
+    return pid if pid in KNOWN_PIDS else None
+
+
+def filename_pid(path):
+    """Vendor files are named ..._pid7398.bin."""
+    m = re.search(r"pid[_-]?([0-9a-f]{4})", os.path.basename(path), re.I)
+    return int(m.group(1), 16) if m else None
+
+
+def model_name(pid):
+    return f"{pid:04X} ({KNOWN_PIDS.get(pid, 'unknown model')})"
+
+
+def check_target(path, data, target_pid, allow_unknown=False):
+    """Is this image meant for target_pid? Returns a list of problems.
+
+    A published image (matched by SHA-256) is authoritative. Anything else is
+    refused unless allow_unknown, and even then an image whose embedded id or
+    file name says it is for another model is always refused."""
+    digest = hashlib.sha256(data).hexdigest()
+    known = KNOWN_IMAGES.get(digest)
+    if known:
+        pid, version = known
+        if pid != target_pid:
+            return [f"image is firmware {version} for {model_name(pid)}, device is {model_name(target_pid)}"]
+        log(f"published image: firmware {version} for {model_name(pid)} — ок")
+        return []
+
+    errors = []
+    emb, named = embedded_pid(data), filename_pid(path)
+    if emb is not None and emb != target_pid:
+        errors.append(f"image carries model id {model_name(emb)}, device is {model_name(target_pid)} "
+                      "— flashing another model's image can brick the device")
+    if named is not None and named != target_pid:
+        errors.append(f"file name says pid {model_name(named)}, device is {model_name(target_pid)}")
+    if not errors and not allow_unknown:
+        errors.append(f"not a published image for {model_name(target_pid)} (sha256 {digest[:16]}…); "
+                      "check the file against firmware/FIRMWARES, or pass --allow-unknown-image")
+    return errors
 
 
 # ---------------------------------------------------------------- транспорт
@@ -189,20 +281,60 @@ class FWSession:
 
 # ---------------------------------------------------------------- обновление
 
+def read_upload_ack(s):
+    """The reply to an upload chunk. Replies to A-channel queries (handshake,
+    firmware string) are never upload ACKs: they mean someone else is polling
+    the device, and used to be counted as an ACK for a chunk."""
+    deadline = time.monotonic() + READ_TIMEOUT_MS / 1000
+    while True:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return b""
+        r = s.read(min(100, max(1, int(left * 1000))))
+        if not r:
+            continue
+        if len(r) >= 2 and r[0] == 0x01 and r[1] in (HANDSHAKE, GET_FIRMWARE):
+            continue
+        return r
+
+
+def ensure_no_other_client(s, listen_s=OTHER_CLIENT_LISTEN_S):
+    """Refuse to flash while something else talks to the device.
+
+    HID input reports are delivered to every open handle, so replies to
+    another program's polling (L-Connect, a monitor service) show up here
+    although we asked for nothing."""
+    if hid.enumerate(VID, BOOTLOADER_PID):
+        raise RuntimeError(f"a device in bootloader mode (0416:{BOOTLOADER_PID:04X}) is on the bus — "
+                           "wait for it to finish restarting, then retry")
+    deadline = time.monotonic() + listen_s
+    while time.monotonic() < deadline:
+        r = s.read(100)
+        if r:
+            raise RuntimeError(
+                f"the device sent a report nobody here asked for ({r[:6].hex(' ')}): another program "
+                "is talking to it. Close L-Connect / stop the monitor service and retry "
+                "(--ignore-other-clients to flash anyway)")
+
+
 def upload_firmware(s, data):
     """B cmd 0x0B чанками по 1013 байт + чтение ACK после каждого."""
     total = len(data)
     n_chunks = (total + B_MAX - 1) // B_MAX
     log(f"загрузка: {total} байт, {n_chunks} пакетов")
     t0 = time.monotonic()
+    odd_ack = False
     for i, off in enumerate(range(0, total, B_MAX)):
         chunk = data[off:off + B_MAX]
         s.write(b_packet(CMD_UPLOAD_FIRMWARE, total, i, chunk))
-        r = s.read(READ_TIMEOUT_MS)
+        r = read_upload_ack(s)
         if not r:
             raise RuntimeError(f"нет ACK на пакет {i + 1}/{n_chunks}")
+        if (r[0], r[1]) != (0x02, CMD_UPLOAD_FIRMWARE) and not odd_ack:
+            odd_ack = True
+            log(f"ВНИМАНИЕ: ACK непривычного вида: {r[:11].hex(' ')}")
         if (i + 1) % 100 == 0 or i + 1 == n_chunks:
-            dt = time.monotonic() - t0
+            dt = max(time.monotonic() - t0, 1e-6)
             log(f"… {i + 1}/{n_chunks} пакетов, {dt:.1f} с ({(i + 1) / dt:.0f} п/с)")
         time.sleep(PACKET_PAUSE_MS / 1000)
 
@@ -223,24 +355,29 @@ def active_firmware(s):
 
 
 def wait_reboot(s, watch_s=REBOOT_WATCH_S):
-    """Ждать перезагрузку MCU: устройство уходит с шины и возвращается."""
+    """Ждать перезагрузку MCU. Returns:
+      "back"   — left the bus and returned;
+      "stayed" — never left (activation was not accepted);
+      "gone"   — left and did not return within watch_s."""
     log("жду перезагрузку устройства…")
     gone = False
     deadline = time.monotonic() + watch_s
     while time.monotonic() < deadline:
-        if not gone:
-            if not hid.enumerate(VID, PID):
-                gone = True
-                log("устройство ушло с шины (перезагрузка)…")
-        elif hid.enumerate(VID, PID):
+        present = bool(hid.enumerate(VID, PID))
+        if not gone and not present:
+            gone = True
+            log("устройство ушло с шины (перезагрузка)…")
+        elif gone and present:
             log("устройство вернулось на шину")
-            return True
-        time.sleep(0.3)
-    return gone
+            return "back"
+        time.sleep(POLL_S)
+    return "gone" if gone else "stayed"
 
 
-def do_flash(path):
+def do_flash(path, allow_unknown=False, ignore_other_clients=False):
     errors, data = verify_image(path)
+    if not errors:
+        errors = check_target(path, data, PID, allow_unknown)
     if errors:
         for e in errors:
             log(f"ОБРАЗ НЕ ГОДЕН: {e}")
@@ -251,6 +388,8 @@ def do_flash(path):
     try:
         s.info()
         s.discard_input()
+        if not ignore_other_clients:
+            ensure_no_other_client(s)
         upload_firmware(s, data)
         time.sleep(PRE_ACTIVATE_PAUSE_S)
         if not active_firmware(s):
@@ -259,34 +398,56 @@ def do_flash(path):
                 "без раздумий; сначала status.")
             sys.exit(2)
         time.sleep(POST_ACTIVATE_PAUSE_S)
-        if wait_reboot(s):
+        state = wait_reboot(s)
+        if state == "back":
             time.sleep(3.0)
             s.close()
             time.sleep(2.0)
             s = FWSession()
             s.info()
             log("=== готово: прошивка применена, помпа снова на связи ===")
-        else:
-            log("устройство не перезагрузилось — активация не принята")
+        elif state == "gone":
+            boot = bool(hid.enumerate(VID, BOOTLOADER_PID))
+            log(f"ОШИБКА: устройство ушло с шины и не вернулось за {REBOOT_WATCH_S:g} с"
+                + (f" — оно в загрузчике (0416:{BOOTLOADER_PID:04X})" if boot else "")
+                + ". Питание не отключать сразу: подождать минуту, затем status; "
+                  "если не вернулось — переподключить USB и снова status.")
             sys.exit(3)
+        else:
+            log("устройство не перезагрузилось — активация не принята "
+                "(код ответа активации выше: 1=нет загрузки, 3=магия, B=копия не совпала)")
+            sys.exit(3)
+    except RuntimeError as e:
+        log(f"ОШИБКА: {e}")
+        sys.exit(6)
     finally:
         s.close()
 
 
 def main():
+    utf8_console()
     ap = argparse.ArgumentParser(description="Прошивка HydroShift LCD (0416:7398)")
     ap.add_argument("action", choices=["verify", "status", "flash"])
     ap.add_argument("image", nargs="?")
     ap.add_argument("--yes", action="store_true", help="подтверждение записи прошивки")
+    ap.add_argument("--allow-unknown-image", action="store_true",
+                    help="accept an image that is not one of the published ones "
+                         "(an image for another model is refused regardless)")
+    ap.add_argument("--ignore-other-clients", action="store_true",
+                    help="flash even if another program is talking to the device")
     args = ap.parse_args()
 
     if args.action == "verify":
         if not args.image:
             ap.error("нужен путь к .bin")
-        errors, _ = verify_image(args.image)
+        errors, data = verify_image(args.image)
+        if not errors:
+            errors = check_target(args.image, data, PID, args.allow_unknown_image)
         if errors:
+            for e in errors:
+                log(f"ОБРАЗ НЕ ГОДЕН: {e}")
             sys.exit(1)
-        log("образ годен для прошивки (проверки устройства воспроизведены)")
+        log(f"образ годен для прошивки {model_name(PID)} (проверки устройства воспроизведены)")
     elif args.action == "status":
         if hid is None:
             log("hid module missing — pip install hid (hidapi)")
@@ -306,7 +467,7 @@ def main():
         if hid is None:
             log("hid module missing — pip install hid (hidapi)")
             sys.exit(5)
-        do_flash(args.image)
+        do_flash(args.image, args.allow_unknown_image, args.ignore_other_clients)
 
 
 if __name__ == "__main__":

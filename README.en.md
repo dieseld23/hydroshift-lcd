@@ -34,11 +34,18 @@ pip install hid pillow          # system: hidapi
 
 python3 tools/aio_lcd.py info          # pump rpm, temp, firmware string
 python3 tools/aio_lcd.py jpeg img.jpg  # show a static image
-python3 tools/aio_lcd.py monitor h264 --refresh 2 --burst 1
+python3 tools/aio_lcd.py monitor h264 --refresh 2 --burst 1 --all-idr
                                        # headless monitor: one standalone
                                        # keyframe every 2 s, then silence
 sudo python3 tools/aio_fw.py flash fw0.7.bin --yes   # firmware downgrade
 ```
+
+`aio_fw.py` only flashes the published 0416:7398 images (matched by SHA-256)
+and refuses an image built for another model, which the device itself would
+accept. It also refuses to flash while another program (L-Connect, a monitor
+service) is talking to the device. `aio_lcd.py` reads the firmware version
+and skips the reset command on firmware older than 1.2, where it never
+answers.
 
 The tools follow the canonical lian-li-linux init sequence (open → 10 s
 pause → firmware → handshake → background reader → mode=1). Requires
@@ -87,4 +94,5 @@ official documentation; errors are possible.
 ## Language
 
 Every document exists in English (`*.en.md`) and Russian (`*.ru.md`).
-The tools' messages are English; code comments are mixed English/Russian.
+The tools' messages and code comments are mostly Russian, with some English
+(output is forced to UTF-8, so it also prints on a Windows console).

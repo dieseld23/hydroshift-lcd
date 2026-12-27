@@ -50,9 +50,25 @@ FPS = 24                                # вендор: screenFrameTime = 41.667
 LCD_ROTATION = 270                      # как в aio_lcd: крутим в рендере
 
 
+def utf8_console():
+    """Messages are Russian; a Windows console (cp1252/cp437) cannot encode
+    them and the first print() raised UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def log(msg):
-    print(time.strftime("%H:%M:%S.") + f"{int(time.time()*1000)%1000:03d}", msg,
-          flush=True)
+    line = time.strftime("%H:%M:%S.") + f"{int(time.time()*1000)%1000:03d} {msg}"
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:        # stream not UTF-8 and utf8_console() was not called
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(line.encode(enc, "replace").decode(enc), flush=True)
 
 
 def c_packet(cmd, total, num, chunk):
@@ -507,6 +523,7 @@ def cmd_stream(args):
 
 
 def main():
+    utf8_console()
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)

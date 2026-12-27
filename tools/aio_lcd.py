@@ -44,6 +44,7 @@ Usage:
 import argparse
 import io
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -82,8 +83,35 @@ RESET_WATCH_S, RESET_QUIET_S = 40.0, 15.0
 LCD_ROTATION = 270
 
 
+RESET_MIN_FW = (1, 2)                 # 0x8E отвечает только на прошивке >= 1.2
+STATUS_POLL_S = 2.0                   # как часто спрашивать 0x17 (вендор: раз в 2 с)
+
+
+def utf8_console():
+    """Messages are Russian; a Windows console (cp1252/cp437) cannot encode
+    them and the first print() raised UnicodeEncodeError."""
+    for stream in (sys.stdout, sys.stderr):
+        enc = (getattr(stream, "encoding", None) or "").lower().replace("-", "")
+        if enc != "utf8" and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 def log(msg):
-    print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:        # stream not UTF-8 and utf8_console() was not called
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(line.encode(enc, "replace").decode(enc), flush=True)
+
+
+def parse_fw_version(text):
+    """'N9,01,HS,SQ,HydroShift,V3.0C.013,1.3' -> (1, 3); None if unrecognised."""
+    m = re.search(r",\s*(\d+)\.(\d+)\s*$", text or "")
+    return (int(m.group(1)), int(m.group(2))) if m else None
 
 
 def parse_handshake(report):
@@ -138,7 +166,7 @@ def find_au_split(data):
     return None
 
 
-def encoder_cmd(fps):
+def encoder_cmd(fps, all_idr=False):
     """encoder_codec_args_live (Libx264): сырые RGBA-кадры -> Annex-B H.264.
     AIO_NVENC=1 — кодировать на GPU (h264_nvenc): CPU почти свободен.
     GOP в обоих случаях НЕ задаём (дефолт ≈ IDR раз в ~10 с — проверенный
@@ -149,15 +177,16 @@ def encoder_cmd(fps):
         "-r", str(fps), "-i", "pipe:0",
         "-r", str(fps),
     ]
+    all_idr = all_idr or os.environ.get("AIO_KEYINT") == "1"
     if os.environ.get("AIO_NVENC") == "1":
         codec = [
             "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll",
             "-profile:v", "baseline", "-bf", "0", "-delay", "0",
             "-pix_fmt", "yuv420p", "-color_range", "pc",
-        ]
+        ] + (["-g", "1"] if all_idr else [])
     else:
         params = "slices=1"
-        if os.environ.get("AIO_KEYINT") == "1":
+        if all_idr:
             # "base frame only" scheme: every frame is a standalone
             # IDR (ничего не зависит от прошлых кадров). ВНИМАНИЕ: IDR раз в 2 с
             # в сплошном потоке с дельтами замораживал дисплей — проверено фото;
@@ -177,6 +206,7 @@ class AioLCD:
         self.h = hid.Device(vid=VID, pid=PID)
         self.rotation = 0
         self.fps = fps
+        self.fw_version = None            # (major, minor) после firmware()
         self._lock = threading.RLock()
         self._stop = threading.Event()
         self._reader = None
@@ -312,7 +342,13 @@ class AioLCD:
                 self._wait_report(GET_FIRMWARE, 1000)      # дата прошивки — следом
             except TimeoutError:
                 pass
+        self.fw_version = parse_fw_version(version)
         return version
+
+    @property
+    def supports_reset(self):
+        """0x8E answers only on firmware >= 1.2. Unknown version: assume it may."""
+        return self.fw_version is None or self.fw_version >= RESET_MIN_FW
 
     def reset(self):
         """reset_device: 0x8E без данных, успех = payload[0] == 1. Устройство
@@ -372,18 +408,32 @@ class AioLCD:
         self._count(access_unit)
         return self.send_b(SEND_H264, access_unit)
 
-    def is_available(self):
-        """is_lcd_available: 0x17. Нет ответа за секунду = доступен; ответ
-        data_len=1, payload 00 = доступен."""
+    def lcd_status(self, timeout_ms=1000):
+        """0x17 -> "available" | "busy" | "no-answer".
+
+        Available means data_len == 1 and payload[0] == 0 (PROTOCOL). The wait
+        is bounded both in time and in reports read, so foreign traffic cannot
+        keep it (and the device lock) forever."""
+        deadline = time.monotonic() + timeout_ms / 1000
         with self._lock:
             self.h.write(b_packet(LCD_AVAILABLE, 0, 0, b""))
-            while True:
-                r = self._read(1000)
+            for _ in range(64):
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    break
+                r = self._read(min(100, left * 1000))
                 if not r:
-                    return True
+                    continue
                 self._take(r)
-                if r[1] == LCD_AVAILABLE:
-                    return len(r) > B_HDR and r[B_HDR] == 0
+                if r[1] == LCD_AVAILABLE and len(r) > B_HDR:
+                    ok = int.from_bytes(r[9:11], "big") == 1 and r[B_HDR] == 0
+                    return "available" if ok else "busy"
+        return "no-answer"
+
+    def is_available(self):
+        """is_lcd_available: как раньше, отсутствие ответа считается «доступен»
+        (см. lcd_status, если нужно отличать тишину от ответа)."""
+        return self.lcd_status() != "busy"
 
     # --- порядок старта ---
     def initialize(self, settle=INIT_SETTLE_S):
@@ -398,6 +448,53 @@ class AioLCD:
         time.sleep(INIT_PAUSE_S)
         reply = self.apply_settings()
         log("LCD control mode=1: " + ack_text(reply, self.ops[-1]))
+
+class Recovery:
+    """PROTOCOL «Recovery (reference logic)»: busy_limit ответов «занят» подряд
+    -> сброс 0x8E (если прошивка его знает) -> пауза -> mode=1 заново.
+
+    check() -> "ok" | "busy" | "recovered". In the busy state the panel still
+    accepts writes but drops the frames, so without this poll a monitor cannot
+    tell that the picture stopped. Silence is not counted as busy. If
+    max_recoveries in a row do not bring the screen back it raises, so a
+    service exits and gets restarted instead of feeding a dead screen."""
+
+    def __init__(self, lcd, busy_limit=3, max_recoveries=3, pause=0.5):
+        self.lcd = lcd
+        self.busy_limit, self.max_recoveries, self.pause = busy_limit, max_recoveries, pause
+        self.busy = self.recoveries = self.silent = 0
+
+    def check(self):
+        status = self.lcd.lcd_status()
+        if status == "available":
+            if self.recoveries:
+                log("экран снова доступен (0x17)")
+            self.busy = self.recoveries = self.silent = 0
+            return "ok"
+        if status == "no-answer":
+            self.silent += 1
+            if self.silent == 3 or self.silent % 100 == 0:
+                log(f"0x17: ответа нет ({self.silent} раз подряд) — считаю экран доступным")
+            return "ok"
+        self.silent = 0
+        self.busy += 1
+        if self.busy < self.busy_limit:
+            return "busy"
+        self.busy = 0
+        self.recoveries += 1
+        if self.recoveries > self.max_recoveries:
+            raise RuntimeError(f"экран занят (0x17) после {self.max_recoveries} восстановлений подряд "
+                               "— нужен перезапуск устройства по питанию/USB")
+        if self.lcd.supports_reset:
+            log(f"экран занят (0x17) {self.busy_limit} раза подряд — сброс 0x8E и mode=1")
+            if not self.lcd.reset():
+                log("сброс не подтверждён — шлю mode=1 без него")
+        else:
+            log(f"экран занят (0x17) {self.busy_limit} раза подряд — прошивка без 0x8E, шлю mode=1")
+        time.sleep(self.pause)
+        self.lcd.apply_settings()
+        return "recovered"
+
 
 def ack_text(reply, op):
     if reply is None:
@@ -433,17 +530,28 @@ def wait_after_reset(watch=RESET_WATCH_S, quiet=RESET_QUIET_S):
 
 
 def clean_start(reset=True, fps=MAX_FPS, settle=INIT_SETTLE_S):
-    """Чистый старт: сброс -> тишина -> initialize(). mode=1 уже применён."""
+    """Чистый старт: сброс -> тишина -> initialize(). mode=1 уже применён.
+    Сброс пропускается на прошивке < 1.2: там 0x8E не отвечает вовсе, и
+    раньше запуск на рекомендованной 0.7 падал с «сброс не подтверждён»."""
     if reset:
         lcd = AioLCD()
+        ok = None
         try:
             show_stale(lcd.drain())
-            ok = lcd.reset()
+            try:
+                version = lcd.firmware()
+            except TimeoutError:
+                version = "?"
+            if lcd.supports_reset:
+                ok = lcd.reset()
+            else:
+                log(f"прошивка {version}: 0x8E есть только с 1.2 — сброс пропущен")
         finally:
             lcd.close()
-        if not ok:
+        if ok is False:
             raise RuntimeError("сброс не подтверждён устройством")
-        wait_after_reset()
+        if ok:
+            wait_after_reset()
     lcd = AioLCD(fps=fps)
     try:
         lcd.initialize(settle)
@@ -527,7 +635,15 @@ class Stream:
     поэтому редкая одиночная подача (2–5 AUs/с разрозненно) даёт подёргивания
     и пропуски (проверено 17.12), а пачки — нет."""
 
-    def __init__(self, send, fps=MAX_FPS, data_interval=1.0, burst=1):
+    def __init__(self, send, fps=MAX_FPS, data_interval=1.0, burst=1,
+                 all_idr=False, health=None, health_interval=STATUS_POLL_S):
+        """health() вызывается раз в health_interval секунд; ответ "recovered"
+        завершает run() с restart=True — вызывающий запускает поток заново, и
+        новый кодировщик начинает с ключевого кадра (после сброса декодеру
+        не от чего считать дельты)."""
+        self.all_idr = all_idr
+        self.health, self.health_interval = health, health_interval
+        self.restart = False
         self.send = send
         self.fps = max(1, min(MAX_FPS, int(fps)))
         self.data_interval = data_interval
@@ -538,12 +654,14 @@ class Stream:
 
     def run(self, render, hold=None):
         """render() отдаёт RGBA WIDTHxHEIGHT; hold — сколько секунд показывать."""
-        enc = subprocess.Popen(encoder_cmd(self.fps), stdin=subprocess.PIPE,
+        self.restart = False
+        enc = subprocess.Popen(encoder_cmd(self.fps, self.all_idr), stdin=subprocess.PIPE,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         sender = threading.Thread(target=self._send_stream, args=(enc.stdout,), daemon=True)
         sender.start()
         started = time.monotonic()
         next_data, next_status, frame = 0.0, started + 60, None
+        next_health = started + self.health_interval
         try:
             while not self.fail and (hold is None or time.monotonic() - started < hold):
                 now = time.monotonic()
@@ -562,7 +680,13 @@ class Stream:
                     s = self.stats
                     log(f"поток идёт: access units {s['au']}, {s['au'] / (now - started):.1f}/с"
                         + f" (пачки по {self.burst} раз в {self.data_interval} с)")
-                time.sleep(max(0.02, min(next_data, next_status) - time.monotonic()))
+                if self.health and now >= next_health:
+                    next_health = now + self.health_interval
+                    if self.health() == "recovered":
+                        self.restart = True
+                        break
+                wake = min(next_data, next_status, next_health if self.health else next_status)
+                time.sleep(max(0.02, wake - time.monotonic()))
             enc.stdin.close()
             enc.wait(timeout=10)
             sender.join(timeout=10)
@@ -784,11 +908,10 @@ def render_monitor(aio):
 
 def run_jpeg_monitor(lcd, interval):
     """Картинка мониторинга кадром JPEG раз в interval секунд. Перед кадром —
-    check_and_recover_lcd: если экран выпал из режима Application, mode=1 заново."""
+    check_and_recover_lcd (Recovery): занят несколько раз подряд -> сброс и mode=1."""
+    recovery = Recovery(lcd)
     while True:
-        if not lcd.is_available():
-            log("экран недоступен (0x17) — шлю mode=1 заново")
-            lcd.apply_settings()
+        recovery.check()
         lcd.send_jpeg(render_monitor(lcd))
         log(f"кадр отправлен (№{lcd.frames['n']})")
         time.sleep(interval)
@@ -826,6 +949,8 @@ def build_parser():
     s.add_argument("--reset", action=argparse.BooleanOptionalAction, default=True)
     s.add_argument("--hold", type=float, help="сколько секунд показывать (по умолчанию — до остановки)")
     s.add_argument("--dry-run", action="store_true", help="без устройства: кодировщик и резак кадров")
+    s.add_argument("--all-idr", action="store_true",
+                   help="каждый кадр — самостоятельный ключевой (keyint=1), без дельт; то же, что AIO_KEYINT=1")
     s.add_argument("--clean", type=int, default=0, metavar="N", help="N циклов чистильщика перед показом (снижает мерцание)")
     m = sub.add_parser("monitor", help="служба: мониторинг на экране")
     m.add_argument("interval", nargs="?", default="10",
@@ -837,6 +962,8 @@ def build_parser():
                    help="яркость N%% — ОДИН пакет mode=4 при старте монитора, дальше яркость не трогаем")
     m.add_argument("--refresh", type=float, default=1.0, metavar="С",
                    help="обновление содержимого раз в С секунд (для h264; 1 = каждую секунду)")
+    m.add_argument("--all-idr", action="store_true",
+                   help="h264: каждый кадр — самостоятельный ключевой (keyint=1); для редких обновлений (--refresh >= 1)")
     m.add_argument("--burst", type=int, default=1, metavar="N",
                    help="пачка из N одинаковых кадров при каждом обновлении (обнуляет дёрганье редкой подачи)")
     cl = sub.add_parser("clean", help="чистильщик остаточного изображения (pixel_cleaner): циклы ч/б+шум+цвета")
@@ -846,6 +973,7 @@ def build_parser():
 
 
 def main():
+    utf8_console()
     args = build_parser().parse_args()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     try:
@@ -862,6 +990,9 @@ def main():
             lcd = AioLCD()
             try:
                 show_stale(lcd.drain())
+                version = lcd.firmware()
+                if not lcd.supports_reset:
+                    raise RuntimeError(f"прошивка {version}: команда сброса 0x8E есть только с 1.2")
                 ok = lcd.reset()
             finally:
                 lcd.close()
@@ -888,7 +1019,8 @@ def main():
                 if lcd:
                     run_cleaner(lcd, args.clean)
                 stream = Stream((lambda au: None) if args.dry_run else lcd.send_h264, args.fps,
-                                data_interval=(1.0 / (args.fps or MAX_FPS)))
+                                data_interval=(1.0 / (args.fps or MAX_FPS)), all_idr=args.all_idr,
+                                health=Recovery(lcd).check if lcd else None)
                 what = "(dry-run, без устройства)" if args.dry_run else ""
                 log(f"НА ЭКРАНЕ: живой поток H.264 {stream.fps} fps{what}"
                     + (f", показываю {args.hold:g} с" if args.hold else ""))
@@ -912,12 +1044,15 @@ def main():
                     log("  ack: " + ack_text(rep, lcd.ops[-1]))
                 if live:
                     stream = Stream(lcd.send_h264, lcd.fps,
-                                    data_interval=args.refresh, burst=args.burst)
+                                    data_interval=args.refresh, burst=args.burst,
+                                    all_idr=args.all_idr, health=Recovery(lcd).check)
                     while True:
                         log("НА ЭКРАНЕ: живой поток H.264 с мониторингом")
                         stream.run(lambda: _turned(monitor_image(lcd)).convert("RGBA").tobytes())
                         if stream.fail:
                             raise RuntimeError(f"поток сорван: {stream.fail}")
+                        if stream.restart:
+                            log("после восстановления экрана поток запускается заново с ключевого кадра")
                 else:
                     log("НА ЭКРАНЕ: картинка мониторинга кадром JPEG")
                     run_jpeg_monitor(lcd, float(args.interval))
