@@ -14,6 +14,8 @@ Docs are provided in **English** and **Russian** (`*.en.md` / `*.ru.md`).
 |---|---|
 | [`docs/PROTOCOL.*.md`](docs/PROTOCOL.en.md) | Full USB HID protocol: channels, commands, init sequence, brightness, recovery |
 | [`docs/FIRMWARE_NOTES.*.md`](docs/FIRMWARE_NOTES.en.md) | Firmware internals: image structure, handler map, display pipeline (0.7 & 1.3), upgrade protocol |
+| [`docs/FIRMWARE_FINDINGS.*.md`](docs/FIRMWARE_FINDINGS.en.md) | Later static findings: display timing differs between 0.7 and 1.2/1.3 (a candidate for the wave, unproven), temperature bytes are fixed zeros, the host-silence timer, what `0x8E` does |
+| [`docs/FLASHING_LINUX.*.md`](docs/FLASHING_LINUX.en.md) | Step-by-step flashing of firmware 0.7 from Linux, with expected output and what each error means |
 | [`docs/CLIENTS.*.md`](docs/CLIENTS.en.md) | What lian-li-linux / whyLIAN / native L-Connect do, vendor differences, client↔firmware map |
 | [`firmware/FIRMWARES.*.md`](firmware/FIRMWARES.en.md) | Official download links + SHA-256 for firmware 0.6/0.7/1.2/1.3 (no binaries) |
 | [`tools/aio_lcd.py`](tools/aio_lcd.py) | Single-file tool: status, static JPEG, H.264 stream, headless monitor |

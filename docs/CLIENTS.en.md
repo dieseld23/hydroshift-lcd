@@ -146,6 +146,22 @@ Default VideoFPS in the struct is 30, but the vendor sets 24 explicitly.
 | fan RGB | A 0x85 | dispatcher SET path |
 | PWM | A 0x8A/0x8B | deferred loop 2 of dispatcher |
 
+> **Address caveat.** Every address in that table is a **1.3 (V300C013)** address.
+> They do not carry across versions — the 0.7 image is 0x8F0 (2,288) bytes shorter and its
+> 0x81 handler sits 0x610 lower.
+> The A-channel 0x81 handshake handler, for reference:
+>
+> | firmware | 0x81 handler |
+> |---|---|
+> | 0.6 B026 | `0x79B4C` |
+> | 0.7 B02C | `0x79D08` |
+> | 1.2 C008 | `0x7A088` |
+> | 1.3 C013 | `0x7A318` |
+>
+> On all four, the three temperature bytes are hardwired zeros
+> (`mov r2,#0` then `strb r2,[r0,#0xa/0xb/0xc]`, i.e. payload bytes 4–6), so the temperature
+> reads 0 on every unit. See [FIRMWARE_FINDINGS](FIRMWARE_FINDINGS.en.md), §3.
+
 ## Conclusions
 
 1. No client command set disables the panel-side jitter — the clients

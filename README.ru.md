@@ -14,6 +14,8 @@ LCD/Vision и HydroShift RGB/TL тот же протокол).
 |---|---|
 | [`docs/PROTOCOL.*.md`](docs/PROTOCOL.ru.md) | Полный USB HID-протокол: каналы, команды, инициализация, яркость, восстановление |
 | [`docs/FIRMWARE_NOTES.*.md`](docs/FIRMWARE_NOTES.ru.md) | Устройство прошивки: структура образа, карта обработчиков, дисплейный конвейер (0.7 и 1.3), протокол обновления |
+| [`docs/FIRMWARE_FINDINGS.*.md`](docs/FIRMWARE_FINDINGS.ru.md) | Более поздние находки статического анализа: тайминги дисплея различаются у 0.7 и 1.2/1.3 (кандидат на причину волны, не доказано), байты температуры — нули, таймер молчания хоста, что делает `0x8E` |
+| [`docs/FLASHING_LINUX.*.md`](docs/FLASHING_LINUX.ru.md) | Прошивка 0.7 из Linux по шагам: ожидаемый вывод и что означает каждая ошибка |
 | [`docs/CLIENTS.*.md`](docs/CLIENTS.ru.md) | Что делают lian-li-linux / whyLIAN / родной L-Connect, отличия вендора, карта «клиент ↔ прошивка» |
 | [`firmware/FIRMWARES.*.md`](firmware/FIRMWARES.ru.md) | Официальные ссылки + SHA-256 прошивок 0.6/0.7/1.2/1.3 (без бинарников) |
 | [`tools/aio_lcd.py`](tools/aio_lcd.py) | Инструмент одним файлом: статус, статичный JPEG, поток H.264, headless-монитор |
